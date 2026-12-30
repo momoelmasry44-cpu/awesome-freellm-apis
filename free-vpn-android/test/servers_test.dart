@@ -61,4 +61,11 @@ void main() {
         {'dead': null, 'far': 300, 'near': 90, 'crowded': 90});
     expect(ranked.map((s) => s.host), ['near', 'far', 'crowded', 'udp', 'dead']);
   });
+
+  test('merges two lists without duplicates', () {
+    final merged = mergeServers([make('a', 'tcp', 1), make('b', 'tcp', 1)],
+        [make('b', 'tcp', 2), make('c', 'tcp', 2)]);
+    expect(merged.map((s) => s.host), ['a', 'b', 'c']);
+    expect(tcpEndpoint(merged[1])!.port, 1);
+  });
 }

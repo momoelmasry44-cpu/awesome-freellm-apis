@@ -158,8 +158,16 @@ Future<ServerResult> loadServers() async {
           .get(Uri.parse(url), headers: {'User-Agent': 'FreeVPN/1.0'})
           .timeout(Duration(seconds: url.contains('vpngate.net') ? 10 : 30));
       if (res.statusCode != 200) continue;
-      final servers = await compute(
+      var servers = await compute(
           parseVpnGateCsv, utf8.decode(res.bodyBytes, allowMalformed: true));
+      if (servers.isNotEmpty && !url.contains('vpngate.net')) {
+        // The GitHub copy can be older than this APK, so offer both lists;
+        // measuring from the phone sorts out the servers that are gone.
+        servers = mergeServers(
+            servers,
+            await compute(
+                parseVpnGateCsv, await rootBundle.loadString(_bundledAsset)));
+      }
       if (servers.isNotEmpty) {
         await prefs.setString(
             _cacheKey, jsonEncode(servers.map((s) => s.toJson()).toList()));
@@ -180,6 +188,12 @@ Future<ServerResult> loadServers() async {
   final list = await compute(parseVpnGateCsv, bundled);
   if (list.isEmpty) throw Exception('تعذر تحميل السيرفرات، تأكد من الإنترنت');
   return ServerResult(list, 'سيرفرات مدمجة');
+}
+
+/// Both lists without duplicates; [first] wins when a server is in both.
+List<VpnServer> mergeServers(List<VpnServer> first, List<VpnServer> second) {
+  final hosts = first.map((s) => s.host).toSet();
+  return [...first, ...second.where((s) => hosts.add(s.host))];
 }
 
 /// Host and port to test, or null for UDP servers (a UDP port does not answer
@@ -218,7 +232,7 @@ Future<Map<String, int?>> measureServers(List<VpnServer> servers,
     }
   }
 
-  await Future.wait(List.generate(25, (_) => worker()));
+  await Future.wait(List.generate(50, (_) => worker()));
   return results;
 }
 
