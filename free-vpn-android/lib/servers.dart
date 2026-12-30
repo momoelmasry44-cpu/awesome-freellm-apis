@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
@@ -127,15 +128,15 @@ List<VpnServer> parseVpnGateCsv(String text) {
 }
 
 // Where the server list comes from, in order:
-//  1. GitHub copy, refreshed every few hours by .github/workflows/update-vpn-servers.yml
-//     (GitHub is reachable almost everywhere, even where vpngate.net is blocked)
-//  2. The official VPN Gate API
+//  1. The official VPN Gate API: always the freshest, servers change daily
+//  2. GitHub copy, for networks where vpngate.net is blocked. It is only as
+//     fresh as the last run of .github/workflows/update-vpn-servers.yml
 //  3. The last list this phone downloaded
 //  4. The list built into the APK (assets/servers.csv)
 const _apiUrls = [
-  'https://github.com/momoelmasry44-cpu/awesome-freellm-apis/releases/download/vpn-servers/servers.csv',
   'https://www.vpngate.net/api/iphone/',
   'http://www.vpngate.net/api/iphone/',
+  'https://github.com/momoelmasry44-cpu/awesome-freellm-apis/releases/download/vpn-servers/servers.csv',
 ];
 const _cacheKey = 'servers_cache_v1';
 const _bundledAsset = 'assets/servers.csv';
@@ -155,7 +156,7 @@ Future<ServerResult> loadServers() async {
     try {
       final res = await http
           .get(Uri.parse(url), headers: {'User-Agent': 'FreeVPN/1.0'})
-          .timeout(const Duration(seconds: 20));
+          .timeout(Duration(seconds: url.contains('vpngate.net') ? 10 : 30));
       if (res.statusCode != 200) continue;
       final servers = await compute(
           parseVpnGateCsv, utf8.decode(res.bodyBytes, allowMalformed: true));
@@ -179,4 +180,63 @@ Future<ServerResult> loadServers() async {
   final list = await compute(parseVpnGateCsv, bundled);
   if (list.isEmpty) throw Exception('تعذر تحميل السيرفرات، تأكد من الإنترنت');
   return ServerResult(list, 'سيرفرات مدمجة');
+}
+
+/// Host and port to test, or null for UDP servers (a UDP port does not answer
+/// a plain connection attempt, so it cannot be measured this way).
+({String host, int port})? tcpEndpoint(VpnServer server) {
+  final config = utf8.decode(base64.decode(server.configBase64),
+      allowMalformed: true);
+  if (!RegExp(r'^\s*proto\s+tcp', multiLine: true).hasMatch(config)) {
+    return null;
+  }
+  final m = RegExp(r'^\s*remote\s+(\S+)\s+(\d+)', multiLine: true)
+      .firstMatch(config);
+  return m == null ? null : (host: m[1]!, port: int.parse(m[2]!));
+}
+
+/// Measures, from this phone, how long each TCP server takes to answer.
+/// Servers that are down or blocked map to null; UDP servers are left out.
+Future<Map<String, int?>> measureServers(List<VpnServer> servers,
+    {Duration timeout = const Duration(seconds: 3)}) async {
+  final results = <String, int?>{};
+  final queue = [...servers];
+  Future<void> worker() async {
+    while (queue.isNotEmpty) {
+      final server = queue.removeAt(0);
+      final target = tcpEndpoint(server);
+      if (target == null) continue;
+      final watch = Stopwatch()..start();
+      try {
+        final socket =
+            await Socket.connect(target.host, target.port, timeout: timeout);
+        results[server.host] = watch.elapsedMilliseconds;
+        socket.destroy();
+      } catch (_) {
+        results[server.host] = null;
+      }
+    }
+  }
+
+  await Future.wait(List.generate(25, (_) => worker()));
+  return results;
+}
+
+/// Fastest first: measured servers by response time plus a penalty for a slow
+/// or crowded line, then unmeasured (UDP) ones, then those that did not answer.
+List<VpnServer> rankServers(List<VpnServer> servers, Map<String, int?> pings) {
+  double cost(VpnServer s) {
+    if (!pings.containsKey(s.host)) return 1e6;
+    final ping = pings[s.host];
+    if (ping == null) return 1e9;
+    final mbpsPerUser = s.mbps / (s.sessions + 1);
+    return ping + 1000 / (mbpsPerUser < 1 ? 1 : mbpsPerUser);
+  }
+
+  // Ties keep the VPN Gate order (List.sort is not stable).
+  final order = {for (final (i, s) in servers.indexed) s: i};
+  return [...servers]..sort((a, b) {
+      final c = cost(a).compareTo(cost(b));
+      return c != 0 ? c : order[a]!.compareTo(order[b]!);
+    });
 }

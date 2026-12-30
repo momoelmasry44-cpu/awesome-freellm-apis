@@ -61,6 +61,10 @@ class _HomePageState extends State<HomePage> {
   int _attempts = 0;
   bool _userWantsConnection = false;
   Timer? _timeout;
+  Map<String, int?> _pings = {};
+  DateTime? _measuredAt;
+  bool _measuring = false;
+  int _session = 0; // changes on every start/stop, so stale work can tell
 
   @override
   void initState() {
@@ -94,6 +98,8 @@ class _HomePageState extends State<HomePage> {
       final r = await loadServers();
       setState(() {
         _servers = r.servers;
+        _pings = {};
+        _measuredAt = null;
         _source = r.source;
       });
     } catch (e) {
@@ -108,7 +114,6 @@ class _HomePageState extends State<HomePage> {
     if (stage.isConnected) {
       _timeout?.cancel();
       _attempts = 0;
-      _tried.clear();
       setState(() => _ui = _Ui.connected);
     } else if (stage == VPNStage.denied) {
       _timeout?.cancel();
@@ -166,7 +171,7 @@ class _HomePageState extends State<HomePage> {
       _ui = _Ui.connecting;
     });
     _timeout?.cancel();
-    _timeout = Timer(const Duration(seconds: 30), () {
+    _timeout = Timer(const Duration(seconds: 20), () {
       if (_ui == _Ui.connecting && _userWantsConnection) _tryNext();
     });
     try {
@@ -204,16 +209,56 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// Finds the fastest servers for this phone, then connects to the best one.
+  Future<void> _start() async {
+    final session = ++_session;
+    _userWantsConnection = true;
+    _attempts = 0;
+    _tried.clear();
+    // Only measure outside the tunnel, or the times would include the VPN.
+    final stale = _measuredAt == null ||
+        DateTime.now().difference(_measuredAt!) > const Duration(minutes: 10);
+    if (_ui == _Ui.disconnected && stale) {
+      setState(() {
+        _current = null;
+        _ui = _Ui.connecting;
+        _measuring = true;
+      });
+      final servers = _servers;
+      final pings = await measureServers(servers);
+      if (!mounted || session != _session) return;
+      setState(() {
+        _measuring = false;
+        if (identical(servers, _servers)) {
+          _pings = pings;
+          _measuredAt = DateTime.now();
+          _servers = rankServers(servers, pings);
+        }
+      });
+    }
+    await _connect();
+  }
+
+  /// The current server is slow: move on to the next best one.
+  Future<void> _switchServer() async {
+    _attempts = 0;
+    _userWantsConnection = true;
+    setState(() => _ui = _Ui.connecting);
+    await _tryNext();
+  }
+
   Future<void> _toggle() async {
     if (_ui == _Ui.disconnected) {
-      _userWantsConnection = true;
-      _attempts = 0;
-      await _connect();
+      await _start();
     } else {
+      _session++;
       _userWantsConnection = false;
       _timeout?.cancel();
       await _vpn.disconnect();
-      setState(() => _ui = _Ui.disconnected);
+      setState(() {
+        _measuring = false;
+        _ui = _Ui.disconnected;
+      });
     }
   }
 
@@ -269,12 +314,8 @@ class _HomePageState extends State<HomePage> {
     if (choice == null) return;
     setState(() => _country = choice.isEmpty ? null : choice);
     _tried.clear();
-    if (_ui != _Ui.disconnected) {
-      // Switch to the new country right away.
-      _userWantsConnection = true;
-      _attempts = 0;
-      await _connect();
-    }
+    // While measuring, the pending start picks the new country by itself.
+    if (_ui != _Ui.disconnected && !_measuring) await _start();
   }
 
   String _bytes(String? v) {
@@ -294,7 +335,8 @@ class _HomePageState extends State<HomePage> {
     };
     final statusText = switch (_ui) {
       _Ui.connected => 'متصل ✔',
-      _Ui.connecting => 'جاري الاتصال...',
+      _Ui.connecting =>
+        _measuring ? 'بندوّر على أسرع سيرفر ليك...' : 'جاري الاتصال...',
       _Ui.disconnected => 'غير متصل',
     };
 
@@ -364,7 +406,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 6),
                 Text(
                   '${_current!.flag} ${_current!.country} • ${_current!.ip}\n'
-                  '${_current!.ping}ms • ${_current!.mbps.toStringAsFixed(1)} Mbps',
+                  '${_pings[_current!.host] ?? '؟'}ms • ${_current!.mbps.toStringAsFixed(1)} Mbps',
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: _muted),
                 ),
@@ -378,6 +420,16 @@ class _HomePageState extends State<HomePage> {
                     _stat(Icons.arrow_downward, _bytes(_status!.byteIn)),
                     _stat(Icons.arrow_upward, _bytes(_status!.byteOut)),
                   ],
+                ),
+              ],
+              if (_ui == _Ui.connected) ...[
+                const SizedBox(height: 16),
+                Center(
+                  child: OutlinedButton.icon(
+                    onPressed: _switchServer,
+                    icon: const Icon(Icons.speed),
+                    label: const Text('بطيء؟ جرّب سيرفر تاني'),
+                  ),
                 ),
               ],
               const SizedBox(height: 32),
